@@ -1,0 +1,10 @@
+# Logging-prone headers added to a request if not already present.
+# Fixed small list — not a wordlist sweep.
+X-Forwarded-For
+X-Forwarded-Host
+X-Forwarded-Proto
+X-Real-IP
+X-Client-IP
+X-Originating-IP
+True-Client-IP
+X-Remote-IP

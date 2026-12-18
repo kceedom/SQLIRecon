@@ -1,0 +1,81 @@
+# SQLIRecon default parameter-name wordlist
+# Merged from:
+#   1. ~/.gf/sqli.json parameter names (gf pattern set, coffinxp/GFpattren)
+#   2. hunt-sqli skill: URL-pattern param examples + Source Discovery param names
+# One name per line. '# ' lines are comments.
+album_id
+by
+campaign
+category
+cid
+class
+column
+date
+delete
+dir
+direction
+email
+end_date
+fetch
+field
+file
+filter
+first name
+from
+id
+item
+join
+keyword
+lang
+last name
+limit
+login
+main
+menu
+name
+nav
+news
+number
+offset
+order
+orm
+page
+params
+pass
+password
+pid
+process
+q
+query
+recherche
+ref
+region
+register
+related_to
+report
+reset
+reset password
+results
+role
+row
+search
+sel
+select
+sleep
+sort
+start_date
+status
+string
+table
+thread
+time
+title
+topic
+type
+uid
+update
+user
+username
+users
+view
+where

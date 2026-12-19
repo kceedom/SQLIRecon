@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import statistics
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -146,6 +147,13 @@ class Scanner:
             resp = self.client.send(req)
         return resp
 
+    def _send_plain(self, point: Point, value: str) -> HttpResponse:
+        """Send without WAF classification; transport failure raises."""
+        resp = self._send(point, value)
+        if resp.status is None:
+            raise _TransportError(resp.error or "no response")
+        return resp
+
     # -- baseline ----------------------------------------------------------
 
     def _measure(self, req: HttpRequest) -> Baseline:
@@ -201,6 +209,50 @@ class Scanner:
             return _body_hash(resp.body) == baseline.body_hash
         tol = max(32, int(0.05 * max(baseline.length, 1)))
         return abs(len(resp.body) - baseline.length) <= tol
+
+    # -- numeric arithmetic evaluation (-1 test) ---------------------------
+
+    def _try_arithmetic(self, point: Point, baseline: Baseline,
+                        res: PointResult,
+                        attempts: list[Attempt]) -> PointResult | None:
+        """Quote-free arithmetic oracle (article: `id=1338-1` -> row 1337).
+
+        For digit-only original values: if the backend evaluates the numeric
+        expression, `n-1` returns the same response as the literal id `n-1`
+        (different from the baseline for `n`, and different from a non-existent
+        id control). Confirmed with two offsets.
+        """
+        raw = (point.original_value or "").strip()
+        if not re.fullmatch(r"-?\d+", raw):
+            return None
+        n = int(raw)
+        off = -1 if n >= 2 else 1
+        if off == -1:
+            pairs = [(f"{n}-1", n - 1), (f"{n}-2", n - 2)]
+        else:
+            pairs = [(f"{n}+1", n + 1), (f"{n}+2", n + 2)]
+        missing = self._send_plain(point, str(n + 1000000))
+        hits = 0
+        for expr, target in pairs:
+            r_a, blk = self._send_with_bypass(point, expr, "arithmetic", attempts)
+            if blk:
+                self._note_waf(res, expr)
+                return None
+            r_c = self._send_plain(point, str(target))
+            if (responses_equal(r_a, r_c)
+                    and not self._similar_to_baseline(r_c, baseline)
+                    and not responses_equal(r_c, missing)):
+                hits += 1
+        if hits >= 2:
+            res.state = "CONFIRMED"
+            res.detection = "arithmetic"
+            res.payload = pairs[0][0]
+            res.evidence.append(
+                f"numeric arithmetic evaluated: {pairs[0][0]!r} matches id "
+                f"{pairs[0][1]} and {pairs[1][0]!r} matches id {pairs[1][1]} "
+                f"(baseline differs, missing-id control differs)")
+            return res
+        return None
 
     # -- WAF-aware send ----------------------------------------------------
 
@@ -287,13 +339,14 @@ class Scanner:
 
     def _fingerprint_dbms(self, point: Point, prefix: str, quote_char: str,
                           true_resp: HttpResponse, false_resp: HttpResponse,
-                          res: PointResult, attempts: list[Attempt]) -> str | None:
+                          res: PointResult, attempts: list[Attempt],
+                          op: str = "AND") -> str | None:
         blocks = 0
         for dbms in self.dbms_order:
             pred = dbmsp.BOOLEAN_FINGERPRINTS.get(dbms)
             if not pred:
                 continue
-            p = dbmsp.boolean_payload(prefix, quote_char, pred)
+            p = dbmsp.boolean_payload(prefix, quote_char, pred, op=op)
             r, blk = self._send_with_bypass(point, p, "dbms_fingerprint", attempts)
             if blk:
                 self._note_waf(res, p)
@@ -310,6 +363,7 @@ class Scanner:
                      attempts: list[Attempt]) -> PointResult | None:
         blocks = 0
         for prefix, q in contexts:
+            op = "AND"
             true_p = dbmsp.boolean_payload(prefix, q, "1=1")
             false_p = dbmsp.boolean_payload(prefix, q, "1=2")
             rt, blk = self._send_with_bypass(point, true_p, "boolean", attempts)
@@ -318,7 +372,14 @@ class Scanner:
                 blocks += 1
                 if self._stage_blocked_enough(blocks):
                     return None
-                continue
+                # blocked keyword/syntax — retry the same context with OR
+                op = "OR"
+                true_p = dbmsp.boolean_payload(prefix, q, "1=1", op=op)
+                false_p = dbmsp.boolean_payload(prefix, q, "1=2", op=op)
+                rt, blk = self._send_with_bypass(point, true_p, "boolean_alt", attempts)
+                if blk:
+                    self._note_waf(res, true_p)
+                    continue
             rf, blk = self._send_with_bypass(point, false_p, "boolean", attempts)
             if blk:
                 self._note_waf(res, false_p)
@@ -354,7 +415,8 @@ class Scanner:
                     f"boolean oracle reproduced: true[{rt.status}/{len(rt.body)}B] "
                     f"vs false[{rf.status}/{len(rf.body)}B]")
                 self._note_bypass(res, attempts)
-                res.dbms = self._fingerprint_dbms(point, prefix, q, rt, rf, res, attempts)
+                res.dbms = self._fingerprint_dbms(point, prefix, q, rt, rf, res,
+                                                  attempts, op=op)
                 if res.dbms:
                     res.evidence.append(f"boolean fingerprint matched: {res.dbms}")
                 return res
@@ -489,17 +551,59 @@ class Scanner:
             return None
 
         blocks = 0
+        alt_budget = max(0, min(self.opt.waf_variant_budget, 8))
         for prefix, q in contexts:
             for dbms in self.dbms_order:
-                p = dbmsp.time_payload(dbms, prefix, q, int(self.opt.sleep))
-                if not p:
+                secs = int(self.opt.sleep)
+                cands = dbmsp.time_payloads(dbms, prefix, q, secs)
+                if not cands:
                     continue
+                p = cands[0]
                 r, blk = self._send_with_bypass(point, p, "time_based", attempts)
                 if blk:
                     self._note_waf(res, p)
                     blocks += 1
                     if self._stage_blocked_enough(blocks):
                         return None
+                    # primary payload blocked → try alternate syntax + OR form
+                    alt_hit = None
+                    alt_first = None
+                    alt_confirm = None
+                    alts = cands[1:] + dbmsp.time_payloads(dbms, prefix, q, secs, op="OR")
+                    for alt in alts:
+                        if alt_budget <= 0:
+                            break
+                        alt_budget -= 1
+                        ra, blka = self._send_with_bypass(point, alt, "time_based_alt",
+                                                          attempts)
+                        if blka:
+                            self._note_waf(res, alt)
+                            continue
+                        if not self._is_delayed(ra, baseline):
+                            continue
+                        rc, blkc = self._send_with_bypass(point, alt,
+                                                          "time_based_alt_confirm", attempts)
+                        if blkc:
+                            self._note_waf(res, alt)
+                            continue
+                        if self._is_delayed(rc, baseline):
+                            alt_hit, alt_first, alt_confirm = alt, ra, rc
+                            break
+                    if alt_hit is not None:
+                        res.state = "CONFIRMED"
+                        res.detection = "time_based"
+                        res.dbms = dbms
+                        res.payload = alt_hit
+                        res.ctx_prefix = prefix
+                        res.ctx_quote = q
+                        res.evidence.append(
+                            f"time-based delay (alternate payload): baseline median "
+                            f"{baseline.elapsed_median:.2f}s -> "
+                            f"{alt_first.elapsed:.2f}s / {alt_confirm.elapsed:.2f}s")
+                        self._note_bypass(res, attempts)
+                        if self._oob_confirm(point, dbms, prefix, q, res, attempts):
+                            res.detection = "time_based+oob"
+                        return res
                     continue
                 if not self._is_delayed(r, baseline):
                     continue
@@ -783,6 +887,11 @@ class Scanner:
             res.evidence.append(
                 f"baseline status {baseline.status} — dead endpoint skipped")
             return res
+
+        # Stage 0.5 — quote-free numeric arithmetic evaluation (-1 test)
+        arith = self._try_arithmetic(point, baseline, res, attempts)
+        if arith is not None:
+            return arith
 
         base_val = point.original_value or ""
         is_identifier = "identifier_param" in (point.tags or [])

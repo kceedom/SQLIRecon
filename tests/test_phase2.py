@@ -499,6 +499,106 @@ class TestPointRoundtrip(unittest.TestCase):
         self.assertEqual(p2.position, p.position)
 
 
+class TestArithmeticAndContexts(unittest.TestCase):
+    def test_arithmetic_confirmed(self):
+        t = Template(method="GET", url="https://example.com/item?id={{PAYLOAD}}",
+                     headers=[], body=None)
+        point = Point(id="pt_arith", request_id="req_arith", origin="observed",
+                      position="query", param_path="id", original_value="1338",
+                      tags=["query"], synthetic=False, template=t)
+        ctx = RequestContext(id="req_arith", source="url_list", method="GET",
+                             url="https://example.com/item?id=1338")
+
+        def g(req):
+            return parse_qs(urlsplit(req.url).query, keep_blank_values=True).get("id", [""])[0]
+
+        def handler(req):
+            v = g(req)
+            table = {"1336": "record-1336", "1337": "record-1337", "1338": "record-1338",
+                     "1338-1": "record-1337", "1338-2": "record-1336"}
+            if v in table:
+                return resp(200, table[v])
+            return resp(404, "not found")
+
+        client = FakeClient(handler)
+        scanner = Scanner(client, ScanOptions(use_oob=False), [ctx])
+        res = scanner.scan_point(point)
+        self.assertEqual(res.state, "CONFIRMED")
+        self.assertEqual(res.detection, "arithmetic")
+        self.assertEqual(res.payload, "1338-1")
+
+    def test_arithmetic_negative_control_no_confirm(self):
+        def handler(req):
+            v = qval(req)
+            if v == "1":
+                return resp(200, "ok")
+            return resp(404, "not found")
+
+        client = FakeClient(handler)
+        scanner = Scanner(client, ScanOptions(use_oob=False), [mk_ctx()])
+        res = scanner.scan_point(mk_point())
+        self.assertNotEqual(res.state, "CONFIRMED")
+
+    def test_extended_contexts_present(self):
+        cs = dbmsp.condition_contexts("1")
+        self.assertIn(("1", ")"), cs)
+        self.assertIn(("1", "')"), cs)
+        self.assertIn(("1", '")'), cs)
+        cs2 = dbmsp.condition_contexts("shoes")
+        self.assertIn(("shoes", ""), cs2)
+
+    def test_time_payloads_alternates(self):
+        for d in dbmsp.RELATIONAL:
+            ps = dbmsp.time_payloads(d, "1", "'", 5)
+            self.assertGreaterEqual(len(ps), 2, d)
+            self.assertEqual(ps[0], dbmsp.time_payload(d, "1", "'", 5))
+        mysql_alts = dbmsp.time_payloads("mysql", "1", "'", 5)
+        self.assertTrue(any("SELECT 1 FROM (SELECT SLEEP(5))" in p for p in mysql_alts))
+        or_ps = dbmsp.time_payloads("mysql", "1", "'", 5, op="OR")
+        self.assertTrue(any(" OR SLEEP(5)" in p for p in or_ps))
+
+    def test_time_alt_fallback_when_primary_blocked(self):
+        def handler(req):
+            v = qval(req)
+            low = v.lower()
+            if "select 1 from (select sleep(5))" in low:
+                return resp(200, "ok", elapsed=5.5)
+            if "sleep(5)" in low:
+                return resp(403, "Attention Required! | Cloudflare. "
+                                 "Sorry, you have been blocked")
+            return resp(200, "ok")
+
+        client = FakeClient(handler)
+        scanner = Scanner(client, ScanOptions(use_oob=False, sleep=5.0), [mk_ctx()])
+        res = scanner.scan_point(mk_point())
+        self.assertEqual(res.state, "CONFIRMED")
+        self.assertEqual(res.detection, "time_based")
+        self.assertIn("SELECT 1 FROM (SELECT SLEEP(5))", res.payload)
+
+    def test_boolean_or_fallback_when_and_blocked(self):
+        def handler(req):
+            v = qval(req)
+            if v == "1":
+                return resp(200, "ok")
+            low = v.lower()
+            if ("1=1" in v or "1=2" in v or "and" in low or "&&" in low
+                    or "(1)=(1)" in v or "(1)=(2)" in v):
+                if " or 1=1" in low:
+                    return resp(200, "ok")
+                if " or 1=2" in low:
+                    return resp(200, "no")
+                return resp(403, "Attention Required! | Cloudflare. "
+                                 "Sorry, you have been blocked")
+            return resp(200, "ok")
+
+        client = FakeClient(handler)
+        scanner = Scanner(client, ScanOptions(use_oob=False), [mk_ctx()])
+        res = scanner.scan_point(mk_point())
+        self.assertEqual(res.state, "CONFIRMED")
+        self.assertEqual(res.detection, "boolean")
+        self.assertIn("OR 1=1", res.payload)
+
+
 class TestLadderFixes(unittest.TestCase):
     def test_waf_block_non_terminal_reaches_time_based(self):
         def handler(req):

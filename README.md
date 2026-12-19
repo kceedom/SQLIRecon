@@ -75,8 +75,11 @@ receive a message for every CONFIRMED / SUSPECTED finding. Env fallbacks:
 `DISCORD_WEBHOOK_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`.
 A repo-local `.env` (git-ignored) is loaded automatically at startup.
 
-Per-point ladder: baseline → error-based context break (+ break-and-repair) → boolean
-differential (+ 5-engine fingerprint) → forced-error oracle → time-based blind → OOB confirm.
+Per-point ladder: baseline → quote-free numeric arithmetic oracle (`n-1`/`n-2` differential with
+response controls) → error-based context break (+ break-and-repair) → boolean differential
+(+ 5-engine fingerprint) → forced-error oracle → time-based blind → OOB confirm. Contexts cover
+single/double quote, LIKE and parenthesis-closing/quote-free forms; time payloads include
+per-DBMS alternate syntax and an OR-operator fallback when the primary payload is blocked by a WAF.
 A WAF block is non-terminal: the blocked payload is recorded, the bypass mutator and the
 remaining stages keep running (bounded by `--max-waf-blocks-per-stage` and
 `--waf-variant-budget`); unresolved blocks are written to `blocked-review.md`.

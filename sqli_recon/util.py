@@ -1,8 +1,40 @@
 """Small shared helpers."""
 from __future__ import annotations
 
+import os
 import re
+from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse, urlsplit, urlunsplit
+
+
+def load_dotenv() -> None:
+    """Load KEY=VALUE pairs from .env (cwd, then project root) into os.environ.
+
+    Does not override variables already set in the environment.
+    """
+    candidates = [Path.cwd() / ".env", Path(__file__).resolve().parent.parent / ".env"]
+    seen: set[Path] = set()
+    for p in candidates:
+        try:
+            rp = p.resolve()
+        except OSError:
+            continue
+        if rp in seen or not rp.is_file():
+            continue
+        seen.add(rp)
+        try:
+            text = rp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, _, v = line.partition("=")
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k:
+                os.environ.setdefault(k, v)
 
 STATIC_EXTENSIONS = {
     "jpg", "jpeg", "png", "gif", "svg", "webp", "ico", "bmp", "tiff",

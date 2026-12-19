@@ -70,6 +70,7 @@ Options: `--sleep 5`, `--neg-drift 0.1`, `--pos-drift 0.5`, `--max-time 30`,
 Notifications are built in (no external `notify` binary): Discord webhook and/or Telegram bot
 receive a message for every CONFIRMED / SUSPECTED finding. Env fallbacks:
 `DISCORD_WEBHOOK_URL`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`.
+A repo-local `.env` (git-ignored) is loaded automatically at startup.
 
 Per-point ladder: baseline → error-based context break (+ break-and-repair) → boolean
 differential (+ 5-engine fingerprint) → forced-error oracle → time-based blind → OOB confirm.

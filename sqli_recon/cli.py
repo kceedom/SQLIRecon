@@ -251,6 +251,8 @@ def cmd_scan(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from .util import load_dotenv
+    load_dotenv()
     parser = argparse.ArgumentParser(
         prog="sqli-recon",
         description="Context-first SQL injection recon — point inventory then gated injection.",

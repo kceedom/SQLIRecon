@@ -499,5 +499,79 @@ class TestPointRoundtrip(unittest.TestCase):
         self.assertEqual(p2.position, p.position)
 
 
+class TestLadderFixes(unittest.TestCase):
+    def test_waf_block_non_terminal_reaches_time_based(self):
+        def handler(req):
+            v = qval(req)
+            if "SLEEP(3)" in v:
+                return resp(200, "ok", elapsed=3.5)
+            if re.search(r"1=1|1=2|\(1\)=\(1\)|\(1\)=\(2\)|&&", v):
+                return resp(403, "Attention Required! | Cloudflare. "
+                                 "Sorry, you have been blocked")
+            return resp(200, "ok")
+
+        client = FakeClient(handler)
+        scanner = Scanner(client, ScanOptions(use_oob=False, sleep=3.0), [mk_ctx()])
+        res = scanner.scan_point(mk_point())
+        self.assertEqual(res.state, "CONFIRMED")
+        self.assertEqual(res.detection, "time_based")
+        self.assertTrue(res.blocked)
+        self.assertTrue(any(a.blocked == "waf" for a in res.attempts))
+
+    def test_transport_error_is_error_not_clean(self):
+        def handler(req):
+            v = qval(req)
+            if v == "1":
+                return resp(200, "ok")
+            return HttpResponse(status=None, headers=[], body="", elapsed=0.001,
+                                error="connection refused")
+
+        client = FakeClient(handler)
+        scanner = Scanner(client, ScanOptions(use_oob=False), [mk_ctx()])
+        res = scanner.scan_point(mk_point())
+        self.assertEqual(res.state, "ERROR")
+        self.assertTrue(any("transport error" in e for e in res.evidence))
+
+    def test_dead_baseline_skipped(self):
+        def handler(req):
+            return resp(404, "not found")
+
+        client = FakeClient(handler)
+        scanner = Scanner(client, ScanOptions(use_oob=False,
+                                              skip_statuses=(404, 410)), [mk_ctx()])
+        res = scanner.scan_point(mk_point())
+        self.assertEqual(res.state, "SKIPPED")
+        self.assertEqual(len(client.requests), 2)  # baseline samples only, no payloads
+
+    def test_expanded_bypass_variants(self):
+        vs = waf.waf_bypass_variants("1' AND 1=1-- -")
+        self.assertTrue(any("\t" in v for v in vs))
+        self.assertTrue(any("&&" in v for v in vs))
+        self.assertTrue(any("＇" in v for v in vs))
+        self.assertTrue(any("(1)=(1)" in v for v in vs))
+        self.assertTrue(any("#" in v for v in vs))
+
+    def test_result_dict_roundtrip_and_load(self):
+        import json
+        import tempfile
+        from dataclasses import asdict
+        from pathlib import Path
+        from sqli_recon.scan import result_from_dict, load_results_jsonl
+
+        res, _ = TestLadder()._scan(lambda req: resp(200, "ok"))
+        d = asdict(res)
+        r2 = result_from_dict(d)
+        self.assertEqual(r2.point_id, res.point_id)
+        self.assertEqual(r2.state, res.state)
+        self.assertEqual(len(r2.attempts), len(res.attempts))
+
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as td:
+            f = Path(td) / "scan-results.jsonl"
+            f.write_text(json.dumps(d) + "\n" + '{"point_id": "truncated')
+            loaded = load_results_jsonl(f)
+        self.assertIn(res.point_id, loaded)
+        self.assertEqual(loaded[res.point_id].state, res.state)
+
+
 if __name__ == "__main__":
     unittest.main()

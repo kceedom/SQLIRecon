@@ -33,12 +33,13 @@ def write_reports(out_dir: str | Path, results: list[PointResult],
     challenge = [r for r in results if r.state == "CHALLENGE"]
     format_gate = [r for r in results if r.state == "FORMAT_GATE"]
     errors = [r for r in results if r.state == "ERROR"]
+    skipped = [r for r in results if r.state == "SKIPPED"]
 
     # ---- findings.md ----
     lines = ["# SQLIRecon — Findings", ""]
     lines.append(f"confirmed: {len(confirmed)} · suspected: {len(suspected)} · "
                  f"blocked: {len(blocked)} · challenge: {len(challenge)} · "
-                 f"format_gate: {len(format_gate)}")
+                 f"format_gate: {len(format_gate)} · skipped: {len(skipped)}")
     lines.append("")
 
     idx = 0
@@ -92,6 +93,9 @@ def write_reports(out_dir: str | Path, results: list[PointResult],
         for r in format_gate:
             bl.append(f"- {r.point_id} — {r.position} · `{r.param_path}` — "
                       f"payload `{r.payload}`")
+        bl.append("")
+    if skipped:
+        bl.append(f"## Skipped — {len(skipped)} points with dead baseline status")
         bl.append("")
     if errors:
         bl.append("## Baseline errors (point not testable)")

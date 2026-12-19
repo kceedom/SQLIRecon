@@ -23,6 +23,18 @@ from .transport import HttpRequest, HttpResponse
 from .waf import classify_block, waf_bypass_variants
 
 
+class _ChallengeStop(Exception):
+    """A challenge page was seen — stop this point's ladder (state CHALLENGE)."""
+
+    def __init__(self, payload: str):
+        super().__init__(payload)
+        self.payload = payload
+
+
+class _TransportError(Exception):
+    """Network/transport failure during a ladder request — point becomes ERROR."""
+
+
 def _body_hash(body: str) -> str:
     return hashlib.sha1(body.encode("utf-8", "replace")).hexdigest()
 
@@ -68,6 +80,9 @@ class PointResult:
     attempts: list[Attempt] = field(default_factory=list)
     ctx_prefix: str | None = None
     ctx_quote: str | None = None
+    blocked: bool = False
+    blocked_payload: str | None = None
+    waf_blocks: int = 0
 
 
 @dataclass
@@ -85,6 +100,10 @@ class ScanOptions:
     neg_drift: float = 0.1
     pos_drift: float = 0.5
     max_time: float = 30.0
+    skip_statuses: tuple[int, ...] = ()
+    transport_retries: int = 1
+    waf_variant_budget: int = 16
+    max_waf_blocks_per_stage: int = 2
 
 
 class Scanner:
@@ -119,14 +138,25 @@ class Scanner:
                            headers=self._with_user_agent(t.headers), body=t.body)
 
     def _send(self, point: Point, payload: str) -> HttpResponse:
-        return self.client.send(self._render_request(point, payload))
+        req = self._render_request(point, payload)
+        resp = self.client.send(req)
+        tries = 0
+        while resp.status is None and tries < max(0, self.opt.transport_retries):
+            tries += 1
+            resp = self.client.send(req)
+        return resp
 
     # -- baseline ----------------------------------------------------------
 
     def _measure(self, req: HttpRequest) -> Baseline:
         samples = []
         for _ in range(max(1, self.opt.baseline_samples)):
-            samples.append(self.client.send(req))
+            s = self.client.send(req)
+            tries = 0
+            while s.status is None and tries < max(0, self.opt.transport_retries):
+                tries += 1
+                s = self.client.send(req)
+            samples.append(s)
         ok = [s for s in samples if s.status is not None]
         if not ok:
             return Baseline(None, 0, "", 0.0, 0.0, 0.0, False,
@@ -174,18 +204,30 @@ class Scanner:
 
     # -- WAF-aware send ----------------------------------------------------
 
+    @staticmethod
+    def _bypass_variant_count(attempts: list[Attempt]) -> int:
+        return sum(1 for a in attempts if a.note == "bypass_variant")
+
     def _send_with_bypass(self, point: Point, payload: str, stage: str,
                           attempts: list[Attempt]) -> tuple[HttpResponse | None, str | None]:
         resp = self._send(point, payload)
+        if resp.status is None:
+            raise _TransportError(resp.error or "no response")
         blk = classify_block(resp)
         attempts.append(Attempt(stage, payload, resp.status, len(resp.body),
                                 resp.elapsed, blocked=blk))
         if blk is None:
             return resp, None
         if blk == "challenge":
-            return None, "challenge"
+            raise _ChallengeStop(payload)
+        if self._bypass_variant_count(attempts) >= self.opt.waf_variant_budget:
+            return None, "waf"
         for variant in waf_bypass_variants(payload):
+            if self._bypass_variant_count(attempts) >= self.opt.waf_variant_budget:
+                break
             r2 = self._send(point, variant)
+            if r2.status is None:
+                raise _TransportError(r2.error or "no response")
             b2 = classify_block(r2)
             attempts.append(Attempt(stage + ":bypass", variant, r2.status,
                                     len(r2.body), r2.elapsed, blocked=b2,
@@ -193,7 +235,7 @@ class Scanner:
             if b2 is None:
                 return r2, None
             if b2 == "challenge":
-                return None, "challenge"
+                raise _ChallengeStop(variant)
         return None, "waf"
 
     @staticmethod
@@ -205,6 +247,16 @@ class Scanner:
             else "challenge page — stopped")
         return res
 
+    @staticmethod
+    def _note_waf(res: PointResult, payload: str) -> None:
+        res.blocked = True
+        res.waf_blocks += 1
+        if res.blocked_payload is None:
+            res.blocked_payload = payload
+
+    def _stage_blocked_enough(self, blocks: int) -> bool:
+        return blocks >= self.opt.max_waf_blocks_per_stage
+
     def _note_bypass(self, res: PointResult, attempts: list[Attempt]) -> None:
         for a in reversed(attempts):
             if a.note == "bypass_variant":
@@ -215,53 +267,82 @@ class Scanner:
 
     def _confirm_repair(self, point: Point, prefix: str, quote_char: str,
                         baseline: Baseline, res: PointResult,
-                        attempts: list[Attempt]) -> tuple[bool, str | None]:
+                        attempts: list[Attempt]) -> bool:
+        blocks = 0
         for p in dbmsp.repair_payloads(prefix, quote_char):
             r, blk = self._send_with_bypass(point, p, "repair", attempts)
             if blk:
-                return False, blk
+                self._note_waf(res, p)
+                blocks += 1
+                if self._stage_blocked_enough(blocks):
+                    break
+                continue
             if self._similar_to_baseline(r, baseline):
                 res.evidence.append(f"repair {p!r} restored the baseline response")
                 self._note_bypass(res, attempts)
-                return True, None
-        return False, None
+                return True
+        return False
 
     # -- stage 2 helpers ---------------------------------------------------
 
     def _fingerprint_dbms(self, point: Point, prefix: str, quote_char: str,
                           true_resp: HttpResponse, false_resp: HttpResponse,
                           res: PointResult, attempts: list[Attempt]) -> str | None:
+        blocks = 0
         for dbms in self.dbms_order:
             pred = dbmsp.BOOLEAN_FINGERPRINTS.get(dbms)
             if not pred:
                 continue
             p = dbmsp.boolean_payload(prefix, quote_char, pred)
             r, blk = self._send_with_bypass(point, p, "dbms_fingerprint", attempts)
-            if blk is None and responses_equal(r, true_resp):
+            if blk:
+                self._note_waf(res, p)
+                blocks += 1
+                if self._stage_blocked_enough(blocks):
+                    break
+                continue
+            if responses_equal(r, true_resp):
                 return dbms
         return None
 
     def _try_boolean(self, point: Point, contexts: list[tuple[str, str]],
                      baseline: Baseline, res: PointResult,
                      attempts: list[Attempt]) -> PointResult | None:
+        blocks = 0
         for prefix, q in contexts:
             true_p = dbmsp.boolean_payload(prefix, q, "1=1")
             false_p = dbmsp.boolean_payload(prefix, q, "1=2")
             rt, blk = self._send_with_bypass(point, true_p, "boolean", attempts)
             if blk:
-                return self._blocked_result(res, blk, true_p)
+                self._note_waf(res, true_p)
+                blocks += 1
+                if self._stage_blocked_enough(blocks):
+                    return None
+                continue
             rf, blk = self._send_with_bypass(point, false_p, "boolean", attempts)
             if blk:
-                return self._blocked_result(res, blk, false_p)
+                self._note_waf(res, false_p)
+                blocks += 1
+                if self._stage_blocked_enough(blocks):
+                    return None
+                continue
             if responses_equal(rt, rf):
                 continue
             # reproducible?
             rt2, blk = self._send_with_bypass(point, true_p, "boolean_confirm", attempts)
             if blk:
-                return self._blocked_result(res, blk, true_p)
+                self._note_waf(res, true_p)
+                blocks += 1
+                if self._stage_blocked_enough(blocks):
+                    return None
+                continue
             rf2, blk = self._send_with_bypass(point, false_p, "boolean_confirm", attempts)
             if blk:
-                return self._blocked_result(res, blk, false_p)
+                self._note_waf(res, false_p)
+                blocks += 1
+                if self._stage_blocked_enough(blocks):
+                    return None
+                continue
             if (responses_equal(rt, rt2) and responses_equal(rf, rf2)
                     and not responses_equal(rt2, rf2)):
                 res.state = "CONFIRMED"
@@ -284,6 +365,7 @@ class Scanner:
     def _try_forced_error(self, point: Point, contexts: list[tuple[str, str]],
                           baseline: Baseline, res: PointResult,
                           attempts: list[Attempt]) -> PointResult | None:
+        blocks = 0
         for prefix, q in contexts:
             for dbms in self.dbms_order:
                 if dbms not in dbmsp.FORCED_ERROR_TEMPLATES and dbms not in dbmsp.CLOUD_DW:
@@ -292,11 +374,21 @@ class Scanner:
                 if p1 is None:
                     continue
                 r1, blk = self._send_with_bypass(point, p1, "forced_error", attempts)
-                if blk or self._similar_to_baseline(r1, baseline):
+                if blk:
+                    self._note_waf(res, p1)
+                    blocks += 1
+                    if self._stage_blocked_enough(blocks):
+                        return None
+                    continue
+                if self._similar_to_baseline(r1, baseline):
                     continue
                 p2 = dbmsp.forced_error_payload(dbms, prefix, q, "1=2")
                 r2, blk = self._send_with_bypass(point, p2, "forced_error_control", attempts)
                 if blk:
+                    self._note_waf(res, p2)
+                    blocks += 1
+                    if self._stage_blocked_enough(blocks):
+                        return None
                     continue
                 if self._similar_to_baseline(r2, baseline):
                     res.state = "CONFIRMED"
@@ -343,6 +435,7 @@ class Scanner:
             return False
         _, blk = self._send_with_bypass(point, payload, "oob", attempts)
         if blk:
+            self._note_waf(res, payload)
             res.evidence.append(f"OOB payload blocked ({blk})")
             return False
         logs = self.oob.wait_for_hit(inst.id, timeout=self.opt.oob_wait)
@@ -360,19 +453,28 @@ class Scanner:
                   attempts: list[Attempt], is_identifier: bool = False
                   ) -> PointResult | None:
         if is_identifier:
+            blocks = 0
             for dbms in self.dbms_order:
                 p = dbmsp.identifier_time_payload(dbms, int(self.opt.sleep))
                 if not p:
                     continue
                 r, blk = self._send_with_bypass(point, p, "time_based_identifier", attempts)
                 if blk:
-                    return self._blocked_result(res, blk, p)
+                    self._note_waf(res, p)
+                    blocks += 1
+                    if self._stage_blocked_enough(blocks):
+                        break
+                    continue
                 if not self._is_delayed(r, baseline):
                     continue
                 r2, blk2 = self._send_with_bypass(point, p, "time_based_identifier_confirm",
                                                   attempts)
                 if blk2:
-                    return self._blocked_result(res, blk2, p)
+                    self._note_waf(res, p)
+                    blocks += 1
+                    if self._stage_blocked_enough(blocks):
+                        break
+                    continue
                 if not self._is_delayed(r2, baseline):
                     continue
                 res.state = "CONFIRMED"
@@ -386,6 +488,7 @@ class Scanner:
                 return res
             return None
 
+        blocks = 0
         for prefix, q in contexts:
             for dbms in self.dbms_order:
                 p = dbmsp.time_payload(dbms, prefix, q, int(self.opt.sleep))
@@ -393,12 +496,20 @@ class Scanner:
                     continue
                 r, blk = self._send_with_bypass(point, p, "time_based", attempts)
                 if blk:
-                    return self._blocked_result(res, blk, p)
+                    self._note_waf(res, p)
+                    blocks += 1
+                    if self._stage_blocked_enough(blocks):
+                        return None
+                    continue
                 if not self._is_delayed(r, baseline):
                     continue
                 r2, blk2 = self._send_with_bypass(point, p, "time_based_confirm", attempts)
                 if blk2:
-                    return self._blocked_result(res, blk2, p)
+                    self._note_waf(res, p)
+                    blocks += 1
+                    if self._stage_blocked_enough(blocks):
+                        return None
+                    continue
                 if not self._is_delayed(r2, baseline):
                     continue
                 res.state = "CONFIRMED"
@@ -419,10 +530,14 @@ class Scanner:
         if "mysql" in self.dbms_order:
             p = dbmsp.mysql_xor_polyglot(int(self.opt.sleep))
             r, blk = self._send_with_bypass(point, p, "time_based_polyglot", attempts)
-            if blk is None and self._is_delayed(r, baseline):
+            if blk:
+                self._note_waf(res, p)
+            elif self._is_delayed(r, baseline):
                 r2, blk2 = self._send_with_bypass(point, p, "time_based_polyglot_confirm",
                                                   attempts)
-                if blk2 is None and self._is_delayed(r2, baseline):
+                if blk2:
+                    self._note_waf(res, p)
+                elif self._is_delayed(r2, baseline):
                     res.state = "CONFIRMED"
                     res.detection = "time_based"
                     res.dbms = "mysql"
@@ -439,12 +554,23 @@ class Scanner:
                    attempts: list[Attempt]) -> PointResult | None:
         if point.position not in ("json_value",):
             return None
+        blocks = 0
         for payload in dbmsp.MONGODB_JSON_PAYLOADS:
             r, blk = self._send_with_bypass(point, payload, "nosql", attempts)
-            if blk or self._similar_to_baseline(r, baseline):
+            if blk:
+                self._note_waf(res, payload)
+                blocks += 1
+                if self._stage_blocked_enough(blocks):
+                    break
+                continue
+            if self._similar_to_baseline(r, baseline):
                 continue
             r2, blk2 = self._send_with_bypass(point, payload, "nosql_confirm", attempts)
             if blk2:
+                self._note_waf(res, payload)
+                blocks += 1
+                if self._stage_blocked_enough(blocks):
+                    break
                 continue
             if not self._similar_to_baseline(r2, baseline) and responses_equal(r, r2):
                 res.state = "SUSPECTED"
@@ -468,13 +594,14 @@ class Scanner:
         return bool(dbmsp.match_error_signatures(resp.body))
 
     def _format_gate_check(self, point: Point, quote_char: str,
-                           attempts: list[Attempt]) -> bool:
+                           attempts: list[Attempt], res: PointResult) -> bool:
         """Doubled-quote + SQL-inert control battery (skill: format-gate check)."""
         doubled = "zz" + quote_char + quote_char + "zz"
         resps = []
         for p in (doubled, "%", "\\"):
             r, blk = self._send_with_bypass(point, p, "format_gate_control", attempts)
             if blk is not None:
+                self._note_waf(res, p)
                 return False
             resps.append(r)
         if not all(self._is_error_like(r) for r in resps):
@@ -490,10 +617,16 @@ class Scanner:
         rb, blk = self._send_with_bypass(point, dbmsp.IDENTIFIER_BOGUS,
                                          "identifier_bogus", attempts)
         if blk is not None:
+            self._note_waf(res, dbmsp.IDENTIFIER_BOGUS)
             return False
+        blocks = 0
         for p in dbmsp.IDENTIFIER_CAST_PROBES:
             r, blk = self._send_with_bypass(point, p, "identifier_cast", attempts)
             if blk is not None:
+                self._note_waf(res, p)
+                blocks += 1
+                if self._stage_blocked_enough(blocks):
+                    break
                 continue
             sig = dbmsp.match_error_signatures(r.body)
             differs = (r.status != rb.status) or (_body_hash(r.body) != _body_hash(rb.body))
@@ -618,7 +751,10 @@ class Scanner:
     def scan_point(self, point: Point) -> PointResult:
         res = self._scan_point(point)
         if res.state == "CONFIRMED" and self.opt.extract:
-            self._maybe_extract(point, res)
+            try:
+                self._maybe_extract(point, res)
+            except (_ChallengeStop, _TransportError) as exc:
+                res.evidence.append(f"extraction stopped: {exc}")
         return res
 
     def _scan_point(self, point: Point) -> PointResult:
@@ -626,11 +762,26 @@ class Scanner:
         res = PointResult(point.id, point.request_id, point.position,
                           point.param_path, state="CLEAN")
         res.attempts = attempts
+        try:
+            return self._scan_point_body(point, res, attempts)
+        except _ChallengeStop as exc:
+            return self._blocked_result(res, "challenge", exc.payload)
+        except _TransportError as exc:
+            res.state = "ERROR"
+            res.evidence.append(f"transport error: {exc}")
+            return res
 
+    def _scan_point_body(self, point: Point, res: PointResult,
+                         attempts: list[Attempt]) -> PointResult:
         baseline = self._baseline_for(point)
         if baseline.status is None:
             res.state = "ERROR"
             res.evidence.append(f"baseline request failed: {baseline.error}")
+            return res
+        if self.opt.skip_statuses and baseline.status in self.opt.skip_statuses:
+            res.state = "SKIPPED"
+            res.evidence.append(
+                f"baseline status {baseline.status} — dead endpoint skipped")
             return res
 
         base_val = point.original_value or ""
@@ -643,13 +794,18 @@ class Scanner:
 
         # Stage 1 — error-based context break
         error_matches: list[str] = []
+        error_blocks = 0
         for prefix, q in contexts:
             if q == "":
                 continue
             probe = prefix + q
             resp, blk = self._send_with_bypass(point, probe, "error_probe", attempts)
             if blk:
-                return self._blocked_result(res, blk, probe)
+                self._note_waf(res, probe)
+                error_blocks += 1
+                if self._stage_blocked_enough(error_blocks):
+                    break
+                continue
             matches = dbmsp.match_error_signatures(resp.body)
             if matches:
                 error_matches = matches
@@ -657,15 +813,13 @@ class Scanner:
                 res.evidence.append(
                     f"error signature {matches[0]} on probe {probe!r} "
                     f"(status {resp.status}, {len(resp.body)}B)")
-                if self._format_gate_check(point, q, attempts):
+                if self._format_gate_check(point, q, attempts, res):
                     res.state = "FORMAT_GATE"
                     res.evidence.append(
                         "format gate: doubled-quote, %, and \\ controls error identically")
                     return res
-                confirmed, blocked = self._confirm_repair(
+                confirmed = self._confirm_repair(
                     point, prefix, q, baseline, res, attempts)
-                if blocked:
-                    return self._blocked_result(res, blocked, probe)
                 if confirmed:
                     res.state = "CONFIRMED"
                     res.detection = "error_based"
@@ -709,6 +863,9 @@ class Scanner:
             res.detection = "identifier_cast_oracle"
             return res
 
+        if res.blocked:
+            return self._blocked_result(res, "waf", res.blocked_payload or "")
+
         return res
 
 
@@ -746,4 +903,50 @@ def load_contexts(path: str | Path) -> list[RequestContext]:
             if line:
                 d = json.loads(line)
                 out.append(RequestContext(**d))
+    return out
+
+
+def result_from_dict(d: dict) -> PointResult:
+    attempts = [
+        Attempt(stage=a.get("stage", ""), payload=a.get("payload", ""),
+                status=a.get("status"), length=a.get("length", 0),
+                elapsed=a.get("elapsed", 0.0), blocked=a.get("blocked"),
+                note=a.get("note", ""))
+        for a in (d.get("attempts") or [])
+    ]
+    return PointResult(
+        point_id=d["point_id"],
+        request_id=d.get("request_id", ""),
+        position=d.get("position", ""),
+        param_path=d.get("param_path", ""),
+        state=d.get("state", "CLEAN"),
+        detection=d.get("detection"),
+        dbms=d.get("dbms"),
+        payload=d.get("payload"),
+        evidence=list(d.get("evidence") or []),
+        attempts=attempts,
+        ctx_prefix=d.get("ctx_prefix"),
+        ctx_quote=d.get("ctx_quote"),
+        blocked=bool(d.get("blocked", False)),
+        blocked_payload=d.get("blocked_payload"),
+        waf_blocks=int(d.get("waf_blocks", 0) or 0),
+    )
+
+
+def load_results_jsonl(path: str | Path) -> dict[str, PointResult]:
+    """Read scan-results.jsonl (checkpoint file) into point_id -> PointResult.
+
+    Truncated/corrupt lines (crash mid-write) are ignored.
+    """
+    out: dict[str, PointResult] = {}
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = result_from_dict(json.loads(line))
+            except Exception:
+                continue
+            out[r.point_id] = r
     return out

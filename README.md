@@ -65,7 +65,10 @@ Options: `--sleep 5`, `--neg-drift 0.1`, `--pos-drift 0.5`, `--max-time 30`,
 `--extract` (post-confirmation: MySQL EXTRACTVALUE, ORDER BY column count, blind char-by-char),
 `--threads N` (concurrent point scans; >1 can reduce time-based reliability),
 `--user-agent STR`, `--debug`, `--stop-first-per-request` (sqltimer `-spm` equivalent),
-`--notify-discord WEBHOOK`, `--notify-telegram-token TOKEN`, `--notify-telegram-chat CHAT_ID`.
+`--notify-discord WEBHOOK`, `--notify-telegram-token TOKEN`, `--notify-telegram-chat CHAT_ID`,
+`--resume` (skip completed points in `out-dir/scan-results.jsonl`, re-try ERROR ones),
+`--skip-status 404,410` (dead-baseline statuses skipped as `SKIPPED`; empty disables),
+`--retries 1`, `--waf-variant-budget 16`, `--max-waf-blocks-per-stage 2`.
 
 Notifications are built in (no external `notify` binary): Discord webhook and/or Telegram bot
 receive a message for every CONFIRMED / SUSPECTED finding. Env fallbacks:
@@ -74,8 +77,11 @@ A repo-local `.env` (git-ignored) is loaded automatically at startup.
 
 Per-point ladder: baseline → error-based context break (+ break-and-repair) → boolean
 differential (+ 5-engine fingerprint) → forced-error oracle → time-based blind → OOB confirm.
-WAF-blocked points go through the bypass mutator; unresolved blocks are written to
-`blocked-review.md`.
+A WAF block is non-terminal: the blocked payload is recorded, the bypass mutator and the
+remaining stages keep running (bounded by `--max-waf-blocks-per-stage` and
+`--waf-variant-budget`); unresolved blocks are written to `blocked-review.md`.
+Transport failures raise ERROR (retried `--retries` times); results are checkpointed to
+`scan-results.jsonl` as they complete, so an interrupted run can be resumed with `--resume`.
 
 Phase 2 outputs: `findings.md`, `blocked-review.md`, `scan-results.jsonl`, `evidence/`.
 

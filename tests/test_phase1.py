@@ -35,6 +35,17 @@ class TestQueryPoints(unittest.TestCase):
         self.assertIn("q=shoes&page={{PAYLOAD}}", by_path["page"].template.url)
 
 
+class TestExcludeParams(unittest.TestCase):
+    def test_exclude_csrf_token_point(self):
+        c = ctx(url="https://example.com/search?q=shoes&csrf_token=abc")
+        opts = PointOptions(enable_variants=False, exclude_params=["csrf_token"])
+        pts = build_points(c, opts)
+        qs = [p for p in pts if p.position == "query"]
+        self.assertEqual([p.param_path for p in qs], ["q"])
+        self.assertIn("csrf_token=abc", qs[0].template.url)
+        self.assertFalse(any("csrf_token" in p.param_path for p in pts))
+
+
 class TestPathPoints(unittest.TestCase):
     def test_mid_path_segment(self):
         c = ctx(url="https://example.com/api/v1/users/42/orders")

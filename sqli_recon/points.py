@@ -61,6 +61,7 @@ class PointOptions:
     wordlist: list[str] = field(default_factory=list)
     add_headers: list[str] = field(default_factory=list)
     enable_variants: bool = True
+    exclude_params: list[str] = field(default_factory=list)
 
 
 def _pid() -> str:
@@ -971,6 +972,21 @@ def _method_variant_points(ctx: RequestContext) -> list[Point]:
 # top-level entry
 # ---------------------------------------------------------------------------
 
+def _param_leaf(param_path: str) -> str:
+    """Extract the leaf parameter name from a point's param_path."""
+    x = param_path.rsplit(":", 1)[-1]
+    x = x.rsplit(".", 1)[-1]
+    x = re.sub(r"\[\d+\]", "", x)
+    x = x.split("@")[0]
+    return x
+
+
+def _is_excluded(point: Point, excluded: set[str]) -> bool:
+    if point.position in ("path_segment", "host_header", "header_added"):
+        return False
+    return _param_leaf(point.param_path).lower() in excluded
+
+
 def build_points(ctx: RequestContext, opts: PointOptions) -> list[Point]:
     points: list[Point] = []
     points += _query_points(ctx)
@@ -997,7 +1013,11 @@ def build_points(ctx: RequestContext, opts: PointOptions) -> list[Point]:
     if opts.wordlist:
         points += _extra_param_points(ctx, opts.wordlist, "wordlist")
 
-    return _dedupe(points)
+    points = _dedupe(points)
+    if opts.exclude_params:
+        excluded = {e.strip().lower() for e in opts.exclude_params if e.strip()}
+        points = [p for p in points if not _is_excluded(p, excluded)]
+    return points
 
 
 def _dedupe(points: list[Point]) -> list[Point]:

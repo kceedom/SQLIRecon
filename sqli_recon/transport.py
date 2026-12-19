@@ -24,11 +24,13 @@ class HttpResponse:
 
 class HttpClient:
     def __init__(self, proxy: str | None = None, timeout: float = 25.0,
-                 delay: float = 0.0, rps: float | None = None):
+                 delay: float = 0.0, rps: float | None = None,
+                 verify: bool = True):
         import httpx  # deferred so tests can swap a fake client without httpx
 
         self._httpx = httpx
-        kwargs: dict = {"timeout": timeout, "follow_redirects": False}
+        kwargs: dict = {"timeout": timeout, "follow_redirects": False,
+                        "verify": verify}
         if proxy:
             try:
                 self._client = httpx.Client(proxy=proxy, **kwargs)

@@ -116,11 +116,16 @@ def cmd_points(args) -> int:
 
     add_headers = _load_name_list(str(WORDLIST_DIR / "header_names.txt"))
 
+    exclude_params: list[str] = []
+    for x in args.exclude_params or []:
+        exclude_params += [v.strip() for v in x.split(",") if v.strip()]
+
     opts = PointOptions(
         custom_params=custom,
         wordlist=wordlist,
         add_headers=add_headers,
         enable_variants=not args.no_variants,
+        exclude_params=exclude_params,
     )
 
     all_points = []
@@ -146,30 +151,51 @@ def cmd_points(args) -> int:
 
 
 def cmd_scan(args) -> int:
+    import json
     import os
+    from dataclasses import asdict
 
     from .oob import HttpWorkbenchClient
     from .reporting import write_reports
-    from .scan import ScanOptions, Scanner, load_contexts, load_points
+    from .scan import (ScanOptions, Scanner, load_contexts, load_points,
+                       load_results_jsonl)
     from .transport import HttpClient
 
-    points = load_points(args.points)
+    all_points = load_points(args.points)
     contexts = load_contexts(args.requests) if args.requests else []
 
     positions: list[str] = []
     for p in args.position or []:
         positions += [x.strip() for x in p.split(",") if x.strip()]
+    points = all_points
     if positions:
         points = [p for p in points if p.position in positions]
     if args.max_points:
         points = points[:args.max_points]
 
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    results_path = out_dir / "scan-results.jsonl"
+
+    prev_results = {}
+    if getattr(args, "resume", False) and results_path.exists():
+        prev_results = load_results_jsonl(results_path)
+        pending = [p for p in points
+                   if not (p.id in prev_results and prev_results[p.id].state != "ERROR")]
+        print(f"resume: {len(prev_results)} prior results loaded, "
+              f"{len(points) - len(pending)} done, {len(pending)} to scan")
+        points = pending
+    elif results_path.exists():
+        results_path.unlink()
+
     print(f"scanning {len(points)} points ...")
     client = HttpClient(proxy=args.proxy, timeout=args.timeout,
-                        delay=args.delay, rps=args.rps)
+                        delay=args.delay, rps=args.rps,
+                        verify=not getattr(args, "insecure", False))
     oob = None
     if not args.no_oob and os.environ.get("HTTPWORKBENCH_API_KEY"):
         oob = HttpWorkbenchClient()
+    skip_statuses = tuple(int(x) for x in re.findall(r"\d+", args.skip_status or ""))
     opts = ScanOptions(
         timeout=args.timeout, delay=args.delay, rps=args.rps,
         sleep=args.sleep, baseline_samples=args.baseline_samples,
@@ -177,6 +203,10 @@ def cmd_scan(args) -> int:
         oob_wait=args.oob_wait, extract=args.extract,
         user_agent=args.user_agent, neg_drift=args.neg_drift,
         pos_drift=args.pos_drift, max_time=args.max_time,
+        skip_statuses=skip_statuses,
+        transport_retries=args.retries,
+        waf_variant_budget=args.waf_variant_budget,
+        max_waf_blocks_per_stage=args.max_waf_blocks_per_stage,
     )
     scanner = Scanner(client, opts, contexts, oob_client=oob)
 
@@ -184,6 +214,14 @@ def cmd_scan(args) -> int:
     stop_first = getattr(args, "stop_first_per_request", False)
     confirmed_reqs: set[str] = set()
     lock = threading.Lock()
+    ckpt_fh = open(results_path, "a", encoding="utf-8") if points else None
+
+    def write_checkpoint(res):
+        if ckpt_fh is None:
+            return
+        with lock:
+            ckpt_fh.write(json.dumps(asdict(res), ensure_ascii=False) + "\n")
+            ckpt_fh.flush()
 
     def scan_one(point):
         if stop_first:
@@ -191,6 +229,7 @@ def cmd_scan(args) -> int:
                 if point.request_id in confirmed_reqs:
                     return None
         res = scanner.scan_point(point)
+        write_checkpoint(res)
         if stop_first and res.state == "CONFIRMED":
             with lock:
                 confirmed_reqs.add(point.request_id)
@@ -206,6 +245,11 @@ def cmd_scan(args) -> int:
             for point in points:
                 raw_results.append(scan_one(point))
     finally:
+        if ckpt_fh is not None:
+            try:
+                ckpt_fh.close()
+            except Exception:
+                pass
         try:
             client.close()
         except Exception:
@@ -221,8 +265,12 @@ def cmd_scan(args) -> int:
             for ev in res.evidence:
                 print(f"    · {ev}")
 
-    points_by_id = {p.id: p for p in points}
-    write_reports(args.out_dir, results, points_by_id)
+    merged = dict(prev_results)
+    for r in results:
+        merged[r.point_id] = r
+    ordered = [merged[p.id] for p in all_points if p.id in merged]
+    points_by_id = {p.id: p for p in all_points}
+    write_reports(args.out_dir, ordered, points_by_id)
 
     from .notify import Notifier
     notifier = Notifier(args.notify_discord, args.notify_telegram_token,
@@ -241,7 +289,7 @@ def cmd_scan(args) -> int:
             notifier.send(text)
 
     counts: dict[str, int] = {}
-    for r in results:
+    for r in ordered:
         counts[r.state] = counts.get(r.state, 0) + 1
     print("results: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
     print(f"wrote {Path(args.out_dir) / 'findings.md'}, "
@@ -278,6 +326,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-wordlist", action="store_true", help="Disable built-in wordlist guessing")
     p.add_argument("--wordlist", help="Wordlist file replacing the built-in param wordlist")
     p.add_argument("--no-variants", action="store_true", help="Disable synthetic variant expansion")
+    p.add_argument("--exclude-params", action="append", default=[],
+                   help="Comma-separated param names to exclude as injection points "
+                        "(still kept in request templates), e.g. csrf_token")
     p.add_argument("--out-dir", default=".", help="Output directory (default: .)")
     p.add_argument("--proxy", help="Proxy URL (e.g. http://127.0.0.1:8080) — phase 2")
     p.add_argument("--delay", type=float, default=None, help="Per-request delay seconds — phase 2")
@@ -293,6 +344,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--requests", help="requests.jsonl (optional; baseline + DBMS hints)")
     s.add_argument("--out-dir", default=".", help="Output directory (default: .)")
     s.add_argument("--proxy", help="Proxy URL (e.g. http://127.0.0.1:8080)")
+    s.add_argument("--insecure", action="store_true",
+                   help="Skip TLS verification (needed when proxying through Burp's CA)")
     s.add_argument("--delay", type=float, default=0.0, help="Per-request delay seconds")
     s.add_argument("--rps", type=float, default=None, help="Requests per second cap")
     s.add_argument("--threads", type=int, default=1,
@@ -318,6 +371,18 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--debug", action="store_true", help="Print evidence lines per point")
     s.add_argument("--stop-first-per-request", action="store_true",
                    help="Skip remaining points of a request after first CONFIRMED (-spm equivalent)")
+    s.add_argument("--resume", action="store_true",
+                   help="Resume from out-dir/scan-results.jsonl: skip completed points "
+                        "(re-attempts only ERROR points), appending new results")
+    s.add_argument("--skip-status", default="404,410",
+                   help="Comma-separated baseline HTTP statuses treated as dead "
+                        "endpoints and skipped (default: 404,410; empty string disables)")
+    s.add_argument("--retries", type=int, default=1,
+                   help="Transport retries per request on connection failure")
+    s.add_argument("--waf-variant-budget", type=int, default=16,
+                   help="Max WAF-bypass variant requests per point")
+    s.add_argument("--max-waf-blocks-per-stage", type=int, default=2,
+                   help="Stop a ladder stage after this many WAF-blocked payloads")
     s.add_argument("--notify-discord", default=None,
                    help="Discord webhook URL — alert on confirmed/suspected findings")
     s.add_argument("--notify-telegram-token", default=None, help="Telegram bot token")
